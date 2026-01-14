@@ -1,5 +1,1 @@
-fastapi
-demucs
-python-multipart
-spleeter
-uvicorn
+-e .

@@ -8,7 +8,15 @@ using `demucs` or `spleeter` when available on the host.
 ```bash
 python -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
+pip install -e .
+```
+
+For linting/formatting:
+
+```bash
+pip install -e ".[dev]"
+ruff check --fix .
+ruff format .
 ```
 
 Install a separator tool (these are included in requirements.txt but can be installed

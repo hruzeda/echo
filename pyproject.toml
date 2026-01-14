@@ -1,0 +1,62 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "stem-separator-api"
+version = "0.1.0"
+description = "FastAPI service that separates audio into stems using demucs or spleeter."
+readme = "README.md"
+requires-python = ">=3.8"
+dependencies = [
+  "demucs",
+  "fastapi",
+  "python-multipart",
+  "spleeter",
+  "uvicorn",
+  "youtube_dl",
+]
+
+[project.optional-dependencies]
+dev = ["ruff>=0.6.0"]
+
+[tool.ruff]
+line-length = 88
+target-version = "py38"
+extend-exclude = [".venv"]
+
+[tool.ruff.lint]
+select = [
+  "E",   # pycodestyle errors
+  "F",   # pyflakes
+  "I",   # isort
+  "B",   # flake8-bugbear
+  "UP",  # pyupgrade
+  "SIM", # flake8-simplify
+]
+
+ignore = [
+  "B008",  # FastAPI dependency defaults (e.g., File(...)) are idiomatic.
+  "UP006", # Python 3.8 can't use built-in generics (list[str], dict[str, str]).
+  "UP045", # Python 3.8 can't use X | None.
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["app"]
+known-third-party = [
+  "demucs",
+  "fastapi",
+  "multipart",
+  "spleeter",
+  "uvicorn",
+  "youtube_dl",
+]
+section-order = [
+  "future",
+  "standard-library",
+  "third-party",
+  "first-party",
+  "local-folder",
+]
+combine-as-imports = true
+force-sort-within-sections = true
