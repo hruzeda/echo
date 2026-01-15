@@ -5,24 +5,26 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "stem-separator-api"
 version = "0.1.0"
-description = "FastAPI service that separates audio into stems using demucs or spleeter."
+description = "FastAPI service that separates audio into stems using demucs."
 readme = "README.md"
-requires-python = ">=3.8"
-dependencies = [
-  "demucs",
-  "fastapi",
-  "python-multipart",
-  "spleeter",
-  "uvicorn",
-  "youtube_dl",
-]
+requires-python = ">=3.11"
+dependencies = ["demucs", "fastapi", "python-multipart", "uvicorn", "yt-dlp"]
 
 [project.optional-dependencies]
 dev = ["ruff>=0.6.0"]
 
+[tool.setuptools]
+include-package-data = false
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["app*"]
+exclude = ["pretrained_models*"]
+namespaces = false
+
 [tool.ruff]
 line-length = 88
-target-version = "py38"
+target-version = "py311"
 extend-exclude = [".venv"]
 
 [tool.ruff.lint]
@@ -36,21 +38,12 @@ select = [
 ]
 
 ignore = [
-  "B008",  # FastAPI dependency defaults (e.g., File(...)) are idiomatic.
-  "UP006", # Python 3.8 can't use built-in generics (list[str], dict[str, str]).
-  "UP045", # Python 3.8 can't use X | None.
+  "B008", # FastAPI dependency defaults (e.g., File(...)) are idiomatic.
 ]
 
 [tool.ruff.lint.isort]
 known-first-party = ["app"]
-known-third-party = [
-  "demucs",
-  "fastapi",
-  "multipart",
-  "spleeter",
-  "uvicorn",
-  "youtube_dl",
-]
+known-third-party = ["demucs", "fastapi", "multipart", "uvicorn", "yt_dlp"]
 section-order = [
   "future",
   "standard-library",

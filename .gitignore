@@ -14,11 +14,13 @@ ENV/
 # Caches
 .pytest_cache/
 .mypy_cache/
+pretrained_models/
 
 # Build artifacts
 build/
 dist/
 *.egg-info/
+stems.zip
 
 # Editors
 .vscode/
@@ -32,3 +34,4 @@ desktop.ini
 # Env files
 .env
 .env.*
+cookies.txt

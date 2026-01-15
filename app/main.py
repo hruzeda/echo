@@ -1,65 +1,315 @@
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
+import copy
+import logging
 import os
 from pathlib import Path
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import time
-from typing import Dict, List, Optional
+from typing import Any, cast
 import zipfile
 
-from fastapi import BackgroundTasks, FastAPI, File, HTTPException, UploadFile
+from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 
-app = FastAPI(title="Stem Separator API")
+try:
+    import yt_dlp
+except Exception:  # pragma: no cover
+    yt_dlp = None
+
+
+def _configure_logging() -> None:
+    level_name = os.getenv("LOG_LEVEL", "INFO").upper().strip()
+    level = getattr(logging, level_name, logging.INFO)
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+
+
+_configure_logging()
+logger = logging.getLogger("echo")
+
+
+def _ensure_venv_scripts_on_path() -> None:
+    try:
+        scripts_dir = str(Path(sys.executable).resolve().parent)
+    except Exception:
+        return
+
+    existing_path = os.environ.get("PATH", "")
+    if scripts_dir and scripts_dir not in existing_path.split(os.pathsep):
+        os.environ["PATH"] = scripts_dir + os.pathsep + existing_path
+
+
+_ensure_venv_scripts_on_path()
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    logger.info("Stem Separator API starting")
+    logger.info("Separator tools on PATH: %s", _available_separators())
+    cookie_path = _resolve_cookiefile_path()
+    if cookie_path:
+        logger.info("yt-dlp cookies enabled: %s", cookie_path)
+    else:
+        logger.info(
+            "yt-dlp cookies not configured (set YDL_COOKIES_FILE "
+            "or place cookies.txt in the working directory)"
+        )
+    yield
+    logger.info("Stem Separator API shutting down")
+
+
+app = FastAPI(title="Stem Separator API", lifespan=lifespan)
 
 SUPPORTED_EXTENSIONS = {".mp3"}
 
 
-def _available_separators() -> List[str]:
-    separators: List[str] = []
-    if shutil.which("spleeter"):
-        separators.append("spleeter")
+def _available_separators() -> list[str]:
+    separators: list[str] = []
     if shutil.which("demucs"):
         separators.append("demucs")
+    logger.debug("Available separators: %s", separators)
     return separators
 
 
 def _run_separator(tool: str, input_path: Path, output_dir: Path) -> Path:
-    if tool == "demucs":
-        cmd = [
-            "demucs",
-            "-n",
-            "htdemucs_6s",
-            "-o",
-            str(output_dir),
-            str(input_path),
-        ]
-        subprocess.run(cmd, check=True)
-        return output_dir / "htdemucs" / input_path.stem
+    match tool:
+        case "demucs":
+            cmd = [
+                "demucs",
+                "-n",
+                "htdemucs",
+                "--two-stems=vocals",
+                "--mp3",
+                "--mp3-preset=2",
+                "-o",
+                str(output_dir),
+                str(input_path),
+            ]
+            start = time.perf_counter()
+            logger.info("Running separator '%s'", tool)
+            logger.debug("Command: %s", " ".join(cmd))
+            subprocess.run(cmd, check=True, capture_output=True, text=True)
+            logger.info(
+                "Separator '%s' finished in %.2fs",
+                tool,
+                time.perf_counter() - start,
+            )
+            return output_dir / "htdemucs" / input_path.stem
+        case _:
+            raise ValueError(f"Unknown separator tool: {tool}")
 
-    if tool == "spleeter":
-        cmd = [
-            "spleeter",
-            "separate",
-            "-p",
-            "spleeter:5stems-16kHz",
-            "-o",
-            str(output_dir),
-            str(input_path),
-        ]
-        subprocess.run(cmd, check=True)
-        return output_dir / input_path.stem
-    raise ValueError(f"Unknown separator tool: {tool}")
+
+def _format_downloader_error_detail(label: str, message: str) -> str:
+    message_preview = message[:500] if message else "unknown error"
+    if "403" in message_preview or "Forbidden" in message_preview:
+        return (
+            f"{label} failed: {message_preview} (YouTube may require cookies or may be "
+            "blocked from this host; try setting YDL_COOKIES_FILE to a "
+            "browser-exported "
+            "cookies.txt (or place cookies.txt in the server working directory)"
+        )
+    return f"{label} failed: {message_preview}"
+
+
+def _validate_netscape_cookie_file(cookie_path: Path) -> None:
+    try:
+        with cookie_path.open("r", encoding="utf-8", errors="ignore") as handle:
+            head = (handle.read(256) or "").lstrip()
+    except OSError as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=(
+                "Cookie file is configured but cannot be read. "
+                f"Path={cookie_path!s} Error={exc}"
+            ),
+        ) from exc
+
+    if not head:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Cookie file is empty: {cookie_path!s}",
+        )
+
+    if head.startswith("{") or head.startswith("["):
+        raise HTTPException(
+            status_code=500,
+            detail=(
+                "Cookie file does not look like Netscape cookies.txt format "
+                "(looks like JSON). "
+                "Re-export as a Netscape cookies.txt and try again. "
+                f"Path={cookie_path!s}"
+            ),
+        )
+
+
+def _resolve_cookiefile_path() -> Path | None:
+    raw = os.getenv("YDL_COOKIES_FILE", "").strip()
+
+    candidates: list[Path] = []
+    if raw:
+        candidates.append(Path(raw).expanduser())
+    else:
+        # Common case: cookies.txt is kept alongside the project and the server
+        # is started from the repo root.
+        candidates.append(Path.cwd() / "cookies.txt")
+        # Fallback: one level above the app package.
+        candidates.append(Path(__file__).resolve().parent.parent / "cookies.txt")
+
+    for candidate in candidates:
+        try:
+            if candidate.exists() and candidate.is_file():
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+def _download_with_ytdlp(url: str, base_opts: dict[str, Any]) -> None:
+    if yt_dlp is None:
+        raise HTTPException(
+            status_code=500,
+            detail="yt-dlp is not installed; URL downloads are unavailable.",
+        )
+
+    ydl_module = yt_dlp
+
+    def _run(opts: dict[str, Any], desc: str) -> None:
+        logger.info("Downloading audio via yt_dlp (%s)", desc)
+        with ydl_module.YoutubeDL(cast(Any, opts)) as ydl:
+            ydl.download([url])
+
+    attempts: list[tuple[str, dict[str, Any]]] = []
+
+    opts_android = copy.deepcopy(base_opts)
+    opts_android.setdefault("extractor_args", {})
+    opts_android["extractor_args"].setdefault("youtube", {})
+    opts_android["extractor_args"]["youtube"]["player_client"] = ["android"]
+    attempts.append(("client=android format=bestaudio/best", opts_android))
+
+    opts_android_m4a = copy.deepcopy(opts_android)
+    opts_android_m4a["format"] = "bestaudio[ext=m4a]/bestaudio/best"
+    attempts.append(("client=android format=prefer-m4a", opts_android_m4a))
+
+    opts_default = copy.deepcopy(base_opts)
+    attempts.append(("client=default format=bestaudio/best", opts_default))
+
+    opts_default_m4a = copy.deepcopy(opts_default)
+    opts_default_m4a["format"] = "bestaudio[ext=m4a]/bestaudio/best"
+    attempts.append(("client=default format=prefer-m4a", opts_default_m4a))
+
+    opts_best = copy.deepcopy(base_opts)
+    opts_best["format"] = "best"
+    attempts.append(("client=default format=best", opts_best))
+
+    last_exc: Exception | None = None
+    error_messages: list[str] = []
+    for desc, opts in attempts:
+        try:
+            _run(opts, desc)
+            return
+        except Exception as exc:
+            last_exc = exc
+            msg = str(exc).strip()
+            error_messages.append(f"{desc}: {msg}")
+            if "Requested format is not available" in msg:
+                continue
+            raise
+
+    combined = " | ".join(error_messages)[-2000:]
+    raise RuntimeError(combined) from last_exc
+
+
+def _download_mp3_from_url(url: str, work_dir: Path) -> Path:
+    normalized_url = (url or "").strip()
+    if not normalized_url:
+        raise HTTPException(status_code=400, detail="Missing URL.")
+
+    if not normalized_url.lower().startswith(("http://", "https://")):
+        raise HTTPException(
+            status_code=400,
+            detail="URL must start with http:// or https://",
+        )
+
+    output_template = str(work_dir / "input.%(ext)s")
+    socket_timeout_seconds = float(os.getenv("YOUTUBE_DL_TIMEOUT_SECONDS", "900"))
+
+    user_agent = os.getenv(
+        "YDL_USER_AGENT",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    )
+    cookies_path = _resolve_cookiefile_path()
+    cookies_file = str(cookies_path) if cookies_path else None
+
+    base_opts = {
+        "format": "bestaudio/best",
+        "outtmpl": output_template,
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "socket_timeout": socket_timeout_seconds,
+        "retries": 3,
+        "cachedir": False,
+        "http_headers": {
+            "User-Agent": user_agent,
+            "Accept-Language": "en-US,en;q=0.9",
+        },
+        "postprocessors": [
+            {
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "mp3",
+            }
+        ],
+    }
+
+    if cookies_file:
+        _validate_netscape_cookie_file(Path(cookies_file))
+        base_opts["cookiefile"] = cookies_file
+
+    try:
+        _download_with_ytdlp(normalized_url, base_opts)
+    except Exception as exc:
+        label = "yt_dlp"
+        message = str(exc).strip()
+        logger.error("%s failed: %r", label, message[:2000])
+        raise HTTPException(
+            status_code=400,
+            detail=_format_downloader_error_detail(label, message),
+        ) from exc
+
+    mp3_path = work_dir / "input.mp3"
+    if mp3_path.exists():
+        return mp3_path
+
+    candidates = sorted(
+        work_dir.glob("*.mp3"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    if candidates:
+        return candidates[0]
+
+    raise HTTPException(
+        status_code=500,
+        detail="youtube-dl completed but no MP3 was produced.",
+    )
 
 
 def _zip_directory(source_dir: Path, zip_path: Path) -> None:
+    logger.info("Creating zip: %s", zip_path)
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zip_file:
         for file_path in source_dir.rglob("*"):
             if file_path.is_file():
                 zip_file.write(file_path, file_path.relative_to(source_dir))
+    logger.info("Zip created (%s)", zip_path)
 
 
 def _rmtree_onerror(func, path_str, exc_info) -> None:
@@ -74,66 +324,149 @@ def _cleanup(path: Path, attempts: int = 8, base_delay_seconds: float = 0.25) ->
     for attempt in range(attempts):
         try:
             shutil.rmtree(path, onerror=_rmtree_onerror)
+            logger.debug("Cleaned up work dir: %s", path)
             return
         except FileNotFoundError:
             return
         except PermissionError:
             if attempt == attempts - 1:
+                logger.warning(
+                    "Failed to cleanup %s after %d attempts (PermissionError)",
+                    path,
+                    attempts,
+                )
                 return
             time.sleep(base_delay_seconds * (attempt + 1))
+
+
+async def _materialize_input_audio(
+    request_id: str,
+    file: UploadFile | None,
+    url: str | None,
+    work_dir: Path,
+) -> Path:
+    if file is None and not (url or "").strip():
+        raise HTTPException(status_code=400, detail="Provide either 'file' or 'url'.")
+    if file is not None and (url or "").strip():
+        raise HTTPException(
+            status_code=400,
+            detail="Provide only one of 'file' or 'url'.",
+        )
+
+    if file is not None:
+        extension = Path(file.filename or "").suffix.lower()
+        if extension not in SUPPORTED_EXTENSIONS:
+            logger.warning("[%s] Unsupported extension: %r", request_id, extension)
+            raise HTTPException(status_code=400, detail="Only MP3 files are supported.")
+
+        input_path = work_dir / f"input{extension}"
+        with input_path.open("wb") as buffer:
+            total_bytes = 0
+            while chunk := await file.read(1024 * 1024):
+                buffer.write(chunk)
+                total_bytes += len(chunk)
+
+        logger.info(
+            "[%s] Saved upload to %s (%.2f MB)",
+            request_id,
+            input_path,
+            total_bytes / (1024 * 1024),
+        )
+        return input_path
+
+    input_path = _download_mp3_from_url(url or "", work_dir)
+    logger.info("[%s] Downloaded URL audio to %s", request_id, input_path)
+    return input_path
+
+
+def _select_separator_and_run(
+    request_id: str,
+    separators: list[str],
+    input_path: Path,
+    output_dir: Path,
+) -> Path:
+    error_messages: list[str] = []
+    for separator in separators:
+        try:
+            logger.info("[%s] Trying separator: %s", request_id, separator)
+            stems_dir = _run_separator(separator, input_path, output_dir)
+            logger.info("[%s] Separator succeeded: %s", request_id, separator)
+            return stems_dir
+        except subprocess.CalledProcessError as exc:
+            stdout_preview = (exc.stdout or "").strip()[:2000]
+            stderr_preview = (exc.stderr or "").strip()[:2000]
+            logger.error(
+                "[%s] %s failed (returncode=%s). stderr=%r stdout=%r",
+                request_id,
+                separator,
+                exc.returncode,
+                stderr_preview,
+                stdout_preview,
+            )
+            error_messages.append(f"{separator} failed (returncode={exc.returncode})")
+
+    logger.error(
+        "[%s] All separators failed: %s",
+        request_id,
+        "; ".join(error_messages),
+    )
+    raise HTTPException(
+        status_code=500,
+        detail="Separation failed: " + "; ".join(error_messages),
+    )
 
 
 @app.post("/separate")
 async def separate_stems(
     background_tasks: BackgroundTasks,
-    file: UploadFile = File(...),
+    file: UploadFile | None = File(None),
+    url: str | None = Form(None),
 ) -> FileResponse:
-    extension = Path(file.filename or "").suffix.lower()
-    if extension not in SUPPORTED_EXTENSIONS:
-        raise HTTPException(status_code=400, detail="Only MP3 files are supported.")
+    request_id = os.urandom(6).hex()
+
+    logger.info(
+        "[%s] /separate called: filename=%r content_type=%r url_provided=%s",
+        request_id,
+        getattr(file, "filename", None),
+        getattr(file, "content_type", None),
+        bool((url or "").strip()),
+    )
 
     separators = _available_separators()
     if not separators:
+        logger.error("[%s] No separator tool found on PATH", request_id)
         raise HTTPException(
             status_code=500,
-            detail="No separator tool found. Install demucs or spleeter.",
+            detail="No separator tool found. Install demucs.",
         )
 
     work_dir = Path(tempfile.mkdtemp(prefix="stems-"))
+    logger.info("[%s] Created work dir: %s", request_id, work_dir)
     background_tasks.add_task(_cleanup, work_dir)
 
-    input_path = work_dir / f"input{extension}"
-
-    with input_path.open("wb") as buffer:
-        while chunk := await file.read(1024 * 1024):
-            buffer.write(chunk)
+    input_path = await _materialize_input_audio(request_id, file, url, work_dir)
 
     output_dir = work_dir / "output"
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    error_messages: List[str] = []
-    stems_dir: Optional[Path] = None
-    for separator in separators:
-        try:
-            stems_dir = _run_separator(separator, input_path, output_dir)
-            break
-        except subprocess.CalledProcessError as exc:
-            error_messages.append(f"{separator} failed: {exc}")
-
-    if stems_dir is None:
-        raise HTTPException(
-            status_code=500,
-            detail="Separation failed: " + "; ".join(error_messages),
-        )
+    stems_dir = _select_separator_and_run(
+        request_id,
+        separators,
+        input_path,
+        output_dir,
+    )
 
     if not stems_dir.exists():
+        logger.error("[%s] Stems directory missing: %s", request_id, stems_dir)
         raise HTTPException(
             status_code=500,
             detail="Separator did not produce stems directory.",
         )
 
     zip_path = work_dir / "stems.zip"
+    logger.info("[%s] Zipping stems from %s", request_id, stems_dir)
     _zip_directory(stems_dir, zip_path)
+    logger.info("[%s] Returning zip: %s", request_id, zip_path)
 
     return FileResponse(
         zip_path,
@@ -143,5 +476,5 @@ async def separate_stems(
 
 
 @app.get("/health")
-async def health() -> Dict[str, str]:
+async def health() -> dict[str, str]:
     return {"status": "ok"}
