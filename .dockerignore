@@ -1,0 +1,30 @@
+# Git
+.git
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyd
+*.pyo
+*.pkl
+*.egg-info/
+.ruff_cache/
+
+# Virtualenvs
+.venv/
+venv/
+ENV/
+
+# Local artifacts / downloads
+stems.zip
+
+# Local credentials / cookies
+cookies.txt
+
+# Large model folders (demucs can download models at runtime)
+pretrained_models/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/

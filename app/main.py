@@ -12,10 +12,16 @@ import sys
 import tempfile
 import time
 from typing import Any, cast
+from urllib.parse import urlparse
 import zipfile
 
-from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import (
+    BackgroundTasks,
+    FastAPI,
+    HTTPException,
+)
 from fastapi.responses import FileResponse
+from pydantic import BaseModel
 
 try:
     import yt_dlp
@@ -339,42 +345,11 @@ def _cleanup(path: Path, attempts: int = 8, base_delay_seconds: float = 0.25) ->
             time.sleep(base_delay_seconds * (attempt + 1))
 
 
-async def _materialize_input_audio(
-    request_id: str,
-    file: UploadFile | None,
-    url: str | None,
-    work_dir: Path,
-) -> Path:
-    if file is None and not (url or "").strip():
-        raise HTTPException(status_code=400, detail="Provide either 'file' or 'url'.")
-    if file is not None and (url or "").strip():
-        raise HTTPException(
-            status_code=400,
-            detail="Provide only one of 'file' or 'url'.",
-        )
+def _materialize_input_audio(request_id: str, url: str, work_dir: Path) -> Path:
+    if not url.strip():
+        raise HTTPException(status_code=400, detail="Provide a 'url'.")
 
-    if file is not None:
-        extension = Path(file.filename or "").suffix.lower()
-        if extension not in SUPPORTED_EXTENSIONS:
-            logger.warning("[%s] Unsupported extension: %r", request_id, extension)
-            raise HTTPException(status_code=400, detail="Only MP3 files are supported.")
-
-        input_path = work_dir / f"input{extension}"
-        with input_path.open("wb") as buffer:
-            total_bytes = 0
-            while chunk := await file.read(1024 * 1024):
-                buffer.write(chunk)
-                total_bytes += len(chunk)
-
-        logger.info(
-            "[%s] Saved upload to %s (%.2f MB)",
-            request_id,
-            input_path,
-            total_bytes / (1024 * 1024),
-        )
-        return input_path
-
-    input_path = _download_mp3_from_url(url or "", work_dir)
+    input_path = _download_mp3_from_url(url, work_dir)
     logger.info("[%s] Downloaded URL audio to %s", request_id, input_path)
     return input_path
 
@@ -416,21 +391,20 @@ def _select_separator_and_run(
     )
 
 
+class SeparateRequest(BaseModel):
+    url: str
+
+
 @app.post("/separate")
 async def separate_stems(
     background_tasks: BackgroundTasks,
-    file: UploadFile | None = File(None),
-    url: str | None = Form(None),
+    payload: SeparateRequest,
 ) -> FileResponse:
     request_id = os.urandom(6).hex()
 
-    logger.info(
-        "[%s] /separate called: filename=%r content_type=%r url_provided=%s",
-        request_id,
-        getattr(file, "filename", None),
-        getattr(file, "content_type", None),
-        bool((url or "").strip()),
-    )
+    parsed = urlparse(payload.url.strip())
+
+    logger.info("[%s] /separate called: url=%s", request_id, parsed.geturl())
 
     separators = _available_separators()
     if not separators:
@@ -444,7 +418,7 @@ async def separate_stems(
     logger.info("[%s] Created work dir: %s", request_id, work_dir)
     background_tasks.add_task(_cleanup, work_dir)
 
-    input_path = await _materialize_input_audio(request_id, file, url, work_dir)
+    input_path = _materialize_input_audio(request_id, payload.url, work_dir)
 
     output_dir = work_dir / "output"
     output_dir.mkdir(parents=True, exist_ok=True)

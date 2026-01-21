@@ -8,7 +8,14 @@ version = "0.1.0"
 description = "FastAPI service that separates audio into stems using demucs."
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["demucs", "fastapi", "python-multipart", "uvicorn", "yt-dlp"]
+dependencies = [
+  "demucs",
+  "fastapi",
+  "python-multipart",
+  "uvicorn",
+  "yt-dlp",
+  "mangum",
+]
 
 [project.optional-dependencies]
 dev = ["ruff>=0.6.0"]
@@ -43,7 +50,14 @@ ignore = [
 
 [tool.ruff.lint.isort]
 known-first-party = ["app"]
-known-third-party = ["demucs", "fastapi", "multipart", "uvicorn", "yt_dlp"]
+known-third-party = [
+  "demucs",
+  "fastapi",
+  "multipart",
+  "uvicorn",
+  "yt_dlp",
+  "mangum",
+]
 section-order = [
   "future",
   "standard-library",
