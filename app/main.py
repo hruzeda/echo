@@ -194,26 +194,30 @@ def _download_with_ytdlp(url: str, base_opts: dict[str, Any]) -> None:
 
     attempts: list[tuple[str, dict[str, Any]]] = []
 
+    opts_251 = copy.deepcopy(base_opts)
+    opts_251["format"] = "251"
+    attempts.append(("format=251 (opus audio)", opts_251))
+
+    opts_default = copy.deepcopy(base_opts)
+    attempts.append(("format=bestaudio/best", opts_default))
+
+    opts_default_m4a = copy.deepcopy(base_opts)
+    opts_default_m4a["format"] = "bestaudio[ext=m4a]/bestaudio/best"
+    attempts.append(("format=prefer-m4a", opts_default_m4a))
+
+    opts_workaround = copy.deepcopy(base_opts)
+    opts_workaround["format"] = "251/250/249/140/139/bestaudio/best"
+    attempts.append(("fallback audio formats", opts_workaround))
+
     opts_android = copy.deepcopy(base_opts)
     opts_android.setdefault("extractor_args", {})
     opts_android["extractor_args"].setdefault("youtube", {})
     opts_android["extractor_args"]["youtube"]["player_client"] = ["android"]
-    attempts.append(("client=android format=bestaudio/best", opts_android))
-
-    opts_android_m4a = copy.deepcopy(opts_android)
-    opts_android_m4a["format"] = "bestaudio[ext=m4a]/bestaudio/best"
-    attempts.append(("client=android format=prefer-m4a", opts_android_m4a))
-
-    opts_default = copy.deepcopy(base_opts)
-    attempts.append(("client=default format=bestaudio/best", opts_default))
-
-    opts_default_m4a = copy.deepcopy(opts_default)
-    opts_default_m4a["format"] = "bestaudio[ext=m4a]/bestaudio/best"
-    attempts.append(("client=default format=prefer-m4a", opts_default_m4a))
+    attempts.append(("android client=bestaudio/best", opts_android))
 
     opts_best = copy.deepcopy(base_opts)
     opts_best["format"] = "best"
-    attempts.append(("client=default format=best", opts_best))
+    attempts.append(("format=best", opts_best))
 
     last_exc: Exception | None = None
     error_messages: list[str] = []
@@ -268,12 +272,6 @@ def _download_mp3_from_url(url: str, work_dir: Path) -> Path:
             "User-Agent": user_agent,
             "Accept-Language": "en-US,en;q=0.9",
         },
-        "postprocessors": [
-            {
-                "key": "FFmpegExtractAudio",
-                "preferredcodec": "mp3",
-            }
-        ],
     }
 
     if cookies_file:
@@ -291,22 +289,54 @@ def _download_mp3_from_url(url: str, work_dir: Path) -> Path:
             detail=_format_downloader_error_detail(label, message),
         ) from exc
 
-    mp3_path = work_dir / "input.mp3"
-    if mp3_path.exists():
-        return mp3_path
+    audio_path = work_dir / "input.mp3"
+    if audio_path.exists():
+        return audio_path
 
     candidates = sorted(
-        work_dir.glob("*.mp3"),
+        work_dir.glob("*"),
         key=lambda p: p.stat().st_mtime,
         reverse=True,
     )
-    if candidates:
-        return candidates[0]
+    if not candidates:
+        raise HTTPException(
+            status_code=500,
+            detail="youtube-dl completed but no audio was downloaded.",
+        )
 
-    raise HTTPException(
-        status_code=500,
-        detail="youtube-dl completed but no MP3 was produced.",
-    )
+    downloaded_path = candidates[0]
+    if downloaded_path.suffix.lower() == ".mp3":
+        return downloaded_path
+
+    logger.info("Converting downloaded audio to MP3: %s", downloaded_path)
+    mp3_path = work_dir / "input.mp3"
+    cmd = [
+        "ffmpeg",
+        "-i",
+        str(downloaded_path),
+        "-q:a",
+        "5",
+        "-y",
+        str(mp3_path),
+    ]
+    logger.debug("FFmpeg command: %s", " ".join(cmd))
+    try:
+        subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=300)
+        logger.info("Audio converted to MP3: %s", mp3_path)
+        return mp3_path
+    except subprocess.CalledProcessError as exc:
+        stderr_preview = (exc.stderr or "").strip()[:500]
+        logger.error("FFmpeg conversion failed: %s", stderr_preview)
+        raise HTTPException(
+            status_code=500,
+            detail=f"Audio conversion to MP3 failed: {stderr_preview}",
+        ) from exc
+    except FileNotFoundError as exc:
+        logger.error("FFmpeg not found")
+        raise HTTPException(
+            status_code=500,
+            detail="FFmpeg is not installed; audio conversion is unavailable.",
+        ) from exc
 
 
 def _zip_directory(source_dir: Path, zip_path: Path) -> None:

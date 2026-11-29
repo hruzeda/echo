@@ -3,11 +3,11 @@ requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "stem-separator-api"
+name = "echo"
 version = "0.1.0"
 description = "FastAPI service that separates audio into stems using demucs."
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.14"
 dependencies = [
   "demucs",
   "fastapi",
