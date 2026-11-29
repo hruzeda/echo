@@ -28,6 +28,13 @@ try:
 except Exception:  # pragma: no cover
     yt_dlp = None
 
+try:
+    import whisper
+    import whisper.utils
+except Exception:  # pragma: no cover
+    whisper = None
+    whisper.utils = None  # type: ignore[attr-defined]
+
 
 def _configure_logging() -> None:
     level_name = os.getenv("LOG_LEVEL", "INFO").upper().strip()
@@ -111,6 +118,37 @@ def _run_separator(tool: str, input_path: Path, output_dir: Path) -> Path:
             return output_dir / "htdemucs" / input_path.stem
         case _:
             raise ValueError(f"Unknown separator tool: {tool}")
+
+
+def _transcribe_to_srt(audio_path: Path, output_srt: Path) -> None:
+    if whisper is None:
+        logger.warning("Whisper not available; skipping transcription")
+        return
+
+    logger.info("Transcribing audio with Whisper: %s", audio_path)
+    start = time.perf_counter()
+
+    try:
+        model = whisper.load_model("base")  # type: ignore[attr-defined]
+        result = model.transcribe(  # type: ignore[attr-defined]
+            str(audio_path), language="en", word_timestamps=True
+        )
+
+        with output_srt.open("w", encoding="utf-8") as f:
+            writer = whisper.utils.WriteSRT(str(output_srt.parent))  # type: ignore[attr-defined]
+            writer.write_result(result, f, {"max_words_per_line": 1})  # type: ignore[attr-defined]
+
+        logger.info(
+            "Transcription complete (%.2fs): %s",
+            time.perf_counter() - start,
+            output_srt,
+        )
+    except Exception as exc:
+        logger.error("Whisper transcription failed: %s", exc)
+        raise HTTPException(
+            status_code=500,
+            detail=f"Audio transcription failed: {str(exc)[:200]}",
+        ) from exc
 
 
 def _format_downloader_error_detail(label: str, message: str) -> str:
@@ -466,6 +504,14 @@ async def separate_stems(
             status_code=500,
             detail="Separator did not produce stems directory.",
         )
+
+    vocals_path = stems_dir / "vocals.mp3"
+    if vocals_path.exists():
+        srt_path = stems_dir / "vocals.srt"
+        logger.info("[%s] Transcribing vocals to SRT", request_id)
+        _transcribe_to_srt(vocals_path, srt_path)
+    else:
+        logger.warning("[%s] Vocals file not found at %s", request_id, vocals_path)
 
     zip_path = work_dir / "stems.zip"
     logger.info("[%s] Zipping stems from %s", request_id, stems_dir)

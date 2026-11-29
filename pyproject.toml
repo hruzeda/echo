@@ -11,6 +11,7 @@ requires-python = ">=3.14"
 dependencies = [
   "demucs",
   "fastapi",
+  "openai-whisper",
   "python-multipart",
   "uvicorn",
   "yt-dlp",
@@ -55,6 +56,7 @@ known-third-party = [
   "fastapi",
   "multipart",
   "uvicorn",
+  "whisper",
   "yt_dlp",
   "mangum",
 ]
