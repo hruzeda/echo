@@ -2,9 +2,14 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 import copy
+from difflib import SequenceMatcher
+import gc
+import json
 import logging
+import math
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -21,19 +26,15 @@ from fastapi import (
     HTTPException,
 )
 from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+import torch
+import whisperx
+from whisperx.utils import WriteSRT
 
 try:
     import yt_dlp
 except Exception:  # pragma: no cover
     yt_dlp = None
-
-try:
-    import whisper
-    import whisper.utils
-except Exception:  # pragma: no cover
-    whisper = None
-    whisper.utils = None  # type: ignore[attr-defined]
 
 
 def _configure_logging() -> None:
@@ -82,6 +83,7 @@ async def lifespan(_: FastAPI):
 app = FastAPI(title="Stem Separator API", lifespan=lifespan)
 
 SUPPORTED_EXTENSIONS = {".mp3"}
+MAX_MEDIA_DURATION_SECONDS = 15 * 60
 
 
 def _available_separators() -> list[str]:
@@ -120,31 +122,123 @@ def _run_separator(tool: str, input_path: Path, output_dir: Path) -> Path:
             raise ValueError(f"Unknown separator tool: {tool}")
 
 
-def _transcribe_to_srt(audio_path: Path, output_srt: Path) -> None:
-    if whisper is None:
-        logger.warning("Whisper not available; skipping transcription")
-        return
+class LyricsAlignmentError(ValueError):
+    pass
 
-    logger.info("Transcribing audio with Whisper: %s", audio_path)
+
+def _lyrics_segments(
+    lyrics: str, segments: list[dict[str, Any]], duration: float
+) -> list[dict[str, Any]]:
+    lyric_words = lyrics.split()
+    detected_words: list[str] = []
+    detected_segments: list[int] = []
+    for index, segment in enumerate(segments):
+        for word in segment["text"].split():
+            detected_words.append(word)
+            detected_segments.append(index)
+
+    def normalized(word: str) -> str:
+        return "".join(re.findall(r"\w+", word.casefold()))
+
+    matcher = SequenceMatcher(
+        None,
+        [normalized(word) for word in lyric_words],
+        [normalized(word) for word in detected_words],
+        autojunk=False,
+    )
+    anchors = [
+        (block.a + offset, detected_segments[block.b + offset])
+        for block in matcher.get_matching_blocks()
+        for offset in range(block.size)
+        if normalized(lyric_words[block.a + offset])
+    ]
+    if not anchors or len(anchors) * 2 < len(lyric_words):
+        raise LyricsAlignmentError(
+            "Could not match enough supplied lyrics to the vocal audio"
+        )
+
+    groups: list[tuple[int, list[str]]] = []
+    anchor_index = 0
+    for index, word in enumerate(lyric_words):
+        while anchor_index + 1 < len(anchors) and abs(
+            anchors[anchor_index + 1][0] - index
+        ) < abs(anchors[anchor_index][0] - index):
+            anchor_index += 1
+        segment_index = anchors[anchor_index][1]
+        if not groups or groups[-1][0] != segment_index:
+            groups.append((segment_index, []))
+        groups[-1][1].append(word)
+
+    result = []
+    for index, words in groups:
+        start = max(0.0, float(segments[index]["start"]) - 1.0)
+        end = min(duration, float(segments[index]["end"]) + 1.0)
+        if end - start > 35:
+            raise LyricsAlignmentError("A lyric section is too long to align safely")
+        result.append({"start": start, "end": end, "text": " ".join(words)})
+    for previous, current in zip(result, result[1:], strict=False):
+        if previous["end"] > current["start"]:
+            boundary = (previous["end"] + current["start"]) / 2
+            previous["end"] = boundary
+            current["start"] = boundary
+    return result
+
+
+def _transcribe_to_srt(
+    audio_path: Path, output_srt: Path, lyrics: str | None = None
+) -> None:
+    logger.info("Transcribing audio with WhisperX: %s", audio_path)
     start = time.perf_counter()
 
     try:
-        model = whisper.load_model("base")  # type: ignore[attr-defined]
-        result = model.transcribe(  # type: ignore[attr-defined]
-            str(audio_path), language="en", word_timestamps=True
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        audio = whisperx.load_audio(str(audio_path))
+        model = whisperx.load_model(
+            "base",
+            device,
+            compute_type="float16" if device == "cuda" else "int8",
+            language="en",
         )
+        result = model.transcribe(audio, batch_size=4)
+        del model
+        gc.collect()
+        if device == "cuda":
+            torch.cuda.empty_cache()
+
+        segments = result["segments"]
+        if lyrics is not None:
+            segments = _lyrics_segments(lyrics, segments, len(audio) / 16000)
+        align_model, metadata = whisperx.load_align_model(
+            language_code="en", device=device
+        )
+        aligned = whisperx.align(segments, align_model, metadata, audio, device)
+        aligned["language"] = "en"
+
+        if lyrics is not None:
+            words = aligned["word_segments"]
+            if [word["word"] for word in words] != lyrics.split() or any(
+                "start" not in word or "end" not in word for word in words
+            ):
+                raise LyricsAlignmentError("Could not align every supplied lyric word")
 
         with output_srt.open("w", encoding="utf-8") as f:
-            writer = whisper.utils.WriteSRT(str(output_srt.parent))  # type: ignore[attr-defined]
-            writer.write_result(result, f, {"max_words_per_line": 1})  # type: ignore[attr-defined]
+            writer = WriteSRT(str(output_srt.parent))
+            writer.write_result(
+                aligned,
+                f,
+                {"max_line_width": 1, "max_line_count": 1, "highlight_words": False},
+            )
 
         logger.info(
             "Transcription complete (%.2fs): %s",
             time.perf_counter() - start,
             output_srt,
         )
+    except LyricsAlignmentError as exc:
+        logger.warning("Lyrics alignment failed: %s", exc)
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
-        logger.error("Whisper transcription failed: %s", exc)
+        logger.exception("WhisperX transcription failed")
         raise HTTPException(
             status_code=500,
             detail=f"Audio transcription failed: {str(exc)[:200]}",
@@ -214,6 +308,66 @@ def _resolve_cookiefile_path() -> Path | None:
         except OSError:
             continue
     return None
+
+
+def _check_download_duration(info: dict[str, Any], *, incomplete: bool = False) -> None:
+    if incomplete:
+        return
+    if info.get("is_live") or info.get("live_status") == "is_live":
+        raise HTTPException(status_code=400, detail="Live streams are not supported.")
+    duration = info.get("duration")
+    if (
+        isinstance(duration, (int, float))
+        and math.isfinite(duration)
+        and duration > MAX_MEDIA_DURATION_SECONDS
+    ):
+        raise HTTPException(
+            status_code=413, detail="Media exceeds the 15-minute limit."
+        )
+
+
+def _check_audio_duration(audio_path: Path) -> None:
+    try:
+        result = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "json",
+                str(audio_path),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        duration = float(json.loads(result.stdout)["format"]["duration"])
+        if not math.isfinite(duration) or duration <= 0:
+            raise ValueError("Invalid audio duration")
+    except FileNotFoundError as exc:
+        logger.error("ffprobe is not installed")
+        raise HTTPException(
+            status_code=500, detail="ffprobe is not installed."
+        ) from exc
+    except (
+        subprocess.SubprocessError,
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+    ) as exc:
+        logger.warning("Unable to determine audio duration for %s: %s", audio_path, exc)
+        raise HTTPException(
+            status_code=400, detail="Unable to determine downloaded audio duration."
+        ) from exc
+
+    if duration > MAX_MEDIA_DURATION_SECONDS:
+        raise HTTPException(
+            status_code=413, detail="Media exceeds the 15-minute limit."
+        )
 
 
 def _download_with_ytdlp(url: str, base_opts: dict[str, Any]) -> None:
@@ -306,6 +460,7 @@ def _download_mp3_from_url(url: str, work_dir: Path) -> Path:
         "socket_timeout": socket_timeout_seconds,
         "retries": 3,
         "cachedir": False,
+        "match_filter": _check_download_duration,
         "http_headers": {
             "User-Agent": user_agent,
             "Accept-Language": "en-US,en;q=0.9",
@@ -318,6 +473,8 @@ def _download_mp3_from_url(url: str, work_dir: Path) -> Path:
 
     try:
         _download_with_ytdlp(normalized_url, base_opts)
+    except HTTPException:
+        raise
     except Exception as exc:
         label = "yt_dlp"
         message = str(exc).strip()
@@ -329,6 +486,7 @@ def _download_mp3_from_url(url: str, work_dir: Path) -> Path:
 
     audio_path = work_dir / "input.mp3"
     if audio_path.exists():
+        _check_audio_duration(audio_path)
         return audio_path
 
     candidates = sorted(
@@ -343,6 +501,7 @@ def _download_mp3_from_url(url: str, work_dir: Path) -> Path:
         )
 
     downloaded_path = candidates[0]
+    _check_audio_duration(downloaded_path)
     if downloaded_path.suffix.lower() == ".mp3":
         return downloaded_path
 
@@ -461,6 +620,7 @@ def _select_separator_and_run(
 
 class SeparateRequest(BaseModel):
     url: str
+    lyrics: str | None = Field(default=None, min_length=1, max_length=10000)
 
 
 @app.post("/separate")
@@ -469,6 +629,9 @@ async def separate_stems(
     payload: SeparateRequest,
 ) -> FileResponse:
     request_id = os.urandom(6).hex()
+
+    if payload.lyrics is not None and not payload.lyrics.strip():
+        raise HTTPException(status_code=422, detail="Lyrics must not be blank")
 
     parsed = urlparse(payload.url.strip())
 
@@ -486,7 +649,11 @@ async def separate_stems(
     logger.info("[%s] Created work dir: %s", request_id, work_dir)
     background_tasks.add_task(_cleanup, work_dir)
 
-    input_path = _materialize_input_audio(request_id, payload.url, work_dir)
+    try:
+        input_path = _materialize_input_audio(request_id, payload.url, work_dir)
+    except Exception:
+        _cleanup(work_dir)
+        raise
 
     output_dir = work_dir / "output"
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -509,7 +676,7 @@ async def separate_stems(
     if vocals_path.exists():
         srt_path = stems_dir / "vocals.srt"
         logger.info("[%s] Transcribing vocals to SRT", request_id)
-        _transcribe_to_srt(vocals_path, srt_path)
+        _transcribe_to_srt(vocals_path, srt_path, payload.lyrics)
     else:
         logger.warning("[%s] Vocals file not found at %s", request_id, vocals_path)
 

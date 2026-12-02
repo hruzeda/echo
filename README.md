@@ -1,40 +1,33 @@
 # Stem Separator API
 
 FastAPI service that accepts a media URL (e.g. YouTube), downloads the audio via
-`yt-dlp`, and separates it into instrument stems using `demucs`.
+`yt-dlp`, separates it into instrument stems using `demucs`, and creates
+word-level vocal subtitles using WhisperX.
 
 ## Setup
 
+Install [uv](https://docs.astral.sh/uv/) and FFmpeg, then run:
+
 ```bash
-python -m venv .venv
-# Windows (PowerShell):
-#   .\.venv\Scripts\Activate.ps1
-# Windows (cmd.exe):
-#   .\.venv\Scripts\activate.bat
-# macOS/Linux:
-#   source .venv/bin/activate
-pip install -e .
+uv sync --python 3.12
 ```
+
+WhisperX 3.8.6 supports Python 3.10–3.13 but requires PyTorch 2.8.
+This project uses an **unsupported** PyTorch 2.10 dependency override to
+address CVE-2026-24747. Only use trusted model files; the override is not a
+guarantee against other vulnerabilities. The first run downloads model files.
 
 For linting/formatting:
 
 ```bash
-pip install -e ".[dev]"
-ruff check --fix .
-ruff format .
-```
-
-Install a separator tool (these are included in requirements.txt but can be installed
-manually if preferred):
-
-```bash
-pip install demucs
+uv sync --extra dev
+uv run ruff check .
 ```
 
 ## Run
 
 ```bash
-uvicorn app.main:app --reload
+uv run uvicorn app.main:app --reload
 ```
 
 ## Docker
@@ -49,11 +42,11 @@ Build a smaller default image that uses CPU-only PyTorch wheels (recommended):
 docker build -t echo:local-cpu .
 ```
 
-Optional: build a CUDA-enabled image by pointing PyTorch installs at a CUDA wheel index.
-Pick the CUDA version that matches your host GPU driver/toolkit.
+Optional: build a CUDA-enabled image by choosing a supported uv PyTorch backend
+that matches your host GPU driver/toolkit.
 
 ```bash
-docker build -t echo:cuda --build-arg TORCH_INDEX_URL=https://download.pytorch.org/whl/cu121 .
+docker build -t echo:cuda --build-arg TORCH_BACKEND=cu128 .
 ```
 
 ### Run
@@ -112,6 +105,11 @@ set YOUTUBE_DL_TIMEOUT_SECONDS=900
 
 ## Usage
 
+Media must be 15 minutes or shorter. Known longer videos and live streams are
+rejected before download. When a source does not report its duration, the audio
+is downloaded and measured before separation; such downloads may still consume
+significant bandwidth and disk space.
+
 ```bash
 curl -X POST "http://127.0.0.1:8000/separate" \
   -H "accept: application/zip" \
@@ -119,3 +117,11 @@ curl -X POST "http://127.0.0.1:8000/separate" \
   -d '{"url":"https://www.youtube.com/watch?v=VIDEO_ID"}' \
   --output stems.zip
 ```
+
+Optionally include `"lyrics"` in the JSON request to align supplied English
+lyrics instead of using the recognized text. The app still transcribes the
+vocals to estimate section boundaries, so alignment can fail if recognition
+differs substantially from the lyrics. Include repeated words and sections as
+they occur in the recording. The response is a ZIP containing the MP3 stems and
+`vocals.srt` with one word per cue. Alignment is best-effort, particularly for
+singing; timestamps should be reviewed.

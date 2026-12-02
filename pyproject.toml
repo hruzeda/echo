@@ -7,19 +7,31 @@ name = "echo"
 version = "0.1.0"
 description = "FastAPI service that separates audio into stems using demucs."
 readme = "README.md"
-requires-python = ">=3.14"
+requires-python = ">=3.12,<3.14"
 dependencies = [
   "demucs",
   "fastapi",
-  "openai-whisper",
   "python-multipart",
+  "torch>=2.10,<2.11",
+  "torchaudio>=2.10,<2.11",
+  "torchcodec>=0.10,<0.11",
+  "torchvision>=0.25,<0.26",
   "uvicorn",
+  "whisperx==3.8.6",
   "yt-dlp",
   "mangum",
 ]
 
 [project.optional-dependencies]
 dev = ["ruff>=0.6.0"]
+
+[tool.uv]
+override-dependencies = [
+  "torch>=2.10,<2.11",
+  "torchaudio>=2.10,<2.11",
+  "torchcodec>=0.10,<0.11",
+  "torchvision>=0.25,<0.26",
+]
 
 [tool.setuptools]
 include-package-data = false
@@ -56,7 +68,7 @@ known-third-party = [
   "fastapi",
   "multipart",
   "uvicorn",
-  "whisper",
+  "whisperx",
   "yt_dlp",
   "mangum",
 ]

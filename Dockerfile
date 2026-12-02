@@ -6,9 +6,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 	PYTHONUNBUFFERED=1 \
 	PIP_NO_CACHE_DIR=1
 
-# demucs depends on PyTorch; default PyPI torch wheels often pull large NVIDIA/CUDA
-# runtime packages. Install CPU-only wheels by default to keep the image smaller.
-ARG TORCH_INDEX_URL=https://download.pytorch.org/whl/cpu
+# Install CPU-only PyTorch wheels by default to keep the image smaller.
+ARG TORCH_BACKEND=cpu
 
 RUN apt-get update \
 	&& apt-get install -y --no-install-recommends ffmpeg \
@@ -16,10 +15,12 @@ RUN apt-get update \
 
 # Copy only what's needed to install and run the service.
 # (Keeps the image clean and improves build caching.)
-COPY pyproject.toml README.md /app/
+COPY pyproject.toml README.md torch-overrides.txt /app/
 COPY app/ /app/app/
 
-RUN pip install --no-cache-dir --index-url ${TORCH_INDEX_URL} torch torchaudio && pip install --no-cache-dir .
+RUN pip install --no-cache-dir uv \
+	&& uv pip install --system --torch-backend ${TORCH_BACKEND} \
+		--overrides torch-overrides.txt .
 
 EXPOSE 8000
 
