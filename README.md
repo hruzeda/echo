@@ -17,6 +17,17 @@ This project uses an **unsupported** PyTorch 2.10 dependency override to
 address CVE-2026-24747. Only use trusted model files; the override is not a
 guarantee against other vulnerabilities. The first run downloads model files.
 
+To also enable the experimental Qwen3-ASR 1.7B and Qwen3 forced aligner:
+
+```bash
+uv sync --python 3.12 --extra qwen
+```
+
+Qwen downloads both model weights on first use and needs considerably more
+memory than the default Whisper base model. A CUDA GPU is recommended; CPU
+inference can be slow. The two backends' dependency compatibility with the
+project's PyTorch override is not guaranteed by their upstream projects.
+
 For linting/formatting:
 
 ```bash
@@ -48,6 +59,8 @@ that matches your host GPU driver/toolkit.
 ```bash
 docker build -t echo:cuda --build-arg TORCH_BACKEND=cu128 .
 ```
+
+Include the optional Qwen backend with `--build-arg WITH_QWEN=1`.
 
 ### Run
 
@@ -123,5 +136,22 @@ lyrics instead of using the recognized text. The app still transcribes the
 vocals to estimate section boundaries, so alignment can fail if recognition
 differs substantially from the lyrics. Include repeated words and sections as
 they occur in the recording. The response is a ZIP containing the MP3 stems and
-`vocals.srt` with one word per cue. Alignment is best-effort, particularly for
-singing; timestamps should be reviewed.
+`vocals.srt`, with one word per cue. Supplied lyric line breaks are not encoded
+in the SRT; the cues retain the order and text of the supplied words.
+Alignment is best-effort, particularly for singing; timestamps should be reviewed.
+If strict alignment fails but enough recognized lyrics remain to estimate word
+timings, the ZIP also contains `alignment-warning.txt`. Those timings are
+interpolated estimates, not forced-aligned timestamps. If there are too few
+usable anchors to estimate timings, the request fails with HTTP 422.
+
+Set `"model": "qwen"` to use Qwen3-ASR and its forced aligner, or omit it
+to use the existing `"whisperx"` default:
+
+```json
+{"url": "https://www.youtube.com/watch?v=VIDEO_ID", "model": "qwen"}
+```
+
+Both backends currently transcribe in English. Qwen processes audio in
+25-second chunks to bound resource use and align longer songs. Words at chunk
+boundaries may be missed or duplicated. Its aligner normalizes punctuation;
+when lyrics are supplied, the original words and punctuation are preserved.

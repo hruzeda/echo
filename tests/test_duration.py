@@ -7,14 +7,13 @@ from unittest.mock import patch
 
 from fastapi import BackgroundTasks, HTTPException
 
-from app.main import (
+from app.download import (
     MAX_MEDIA_DURATION_SECONDS,
-    SeparateRequest,
     _check_audio_duration,
     _check_download_duration,
     _download_mp3_from_url,
-    separate_stems,
 )
+from app.main import SeparateRequest, separate_stems
 
 
 class DurationTests(unittest.TestCase):
@@ -48,7 +47,7 @@ class DurationTests(unittest.TestCase):
                     returncode=0,
                     stdout=json.dumps({"format": {"duration": duration}}),
                 )
-                with patch("app.main.subprocess.run", return_value=result):
+                with patch("app.download.subprocess.run", return_value=result):
                     if status is None:
                         _check_audio_duration(Path("input.mp3"))
                     else:
@@ -65,10 +64,10 @@ class DurationTests(unittest.TestCase):
                 (work_dir / "input.webm").write_bytes(b"audio")
 
             with (
-                patch("app.main._resolve_cookiefile_path", return_value=None),
-                patch("app.main._download_with_ytdlp", side_effect=download),
-                patch("app.main._check_audio_duration") as check,
-                patch("app.main.subprocess.run") as convert,
+                patch("app.download._resolve_cookiefile_path", return_value=None),
+                patch("app.download._download_with_ytdlp", side_effect=download),
+                patch("app.download._check_audio_duration") as check,
+                patch("app.download.subprocess.run") as convert,
             ):
                 _download_mp3_from_url("https://example.com/audio", work_dir)
             check.assert_called_once_with(work_dir / "input.webm")

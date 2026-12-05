@@ -8,6 +8,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 # Install CPU-only PyTorch wheels by default to keep the image smaller.
 ARG TORCH_BACKEND=cpu
+ARG WITH_QWEN=0
 
 RUN apt-get update \
 	&& apt-get install -y --no-install-recommends ffmpeg \
@@ -19,8 +20,13 @@ COPY pyproject.toml README.md torch-overrides.txt /app/
 COPY app/ /app/app/
 
 RUN pip install --no-cache-dir uv \
-	&& uv pip install --system --torch-backend ${TORCH_BACKEND} \
-		--overrides torch-overrides.txt .
+	&& if [ "$WITH_QWEN" = "1" ]; then \
+		uv pip install --system --torch-backend "${TORCH_BACKEND}" \
+			--overrides torch-overrides.txt --extra qwen .; \
+	else \
+		uv pip install --system --torch-backend "${TORCH_BACKEND}" \
+			--overrides torch-overrides.txt .; \
+	fi
 
 EXPOSE 8000
 
