@@ -12,7 +12,7 @@ dependencies = [
   "demucs",
   "fastapi",
   "python-multipart",
-  "torch>=2.10,<2.11",
+  "torch>=2.13.0,<2.14",
   "torchaudio>=2.10,<2.11",
   "torchcodec>=0.10,<0.11",
   "torchvision>=0.25,<0.26",
@@ -28,7 +28,7 @@ qwen = ["qwen-asr==0.0.6"]
 
 [tool.uv]
 override-dependencies = [
-  "torch>=2.10,<2.11",
+  "torch>=2.13.0,<2.14",
   "torchaudio>=2.10,<2.11",
   "torchcodec>=0.10,<0.11",
   "torchvision>=0.25,<0.26",
