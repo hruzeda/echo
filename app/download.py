@@ -51,7 +51,7 @@ def _validate_netscape_cookie_file(cookie_path: Path) -> None:
             detail=f"Cookie file is empty: {cookie_path!s}",
         )
 
-    if head.startswith("{") or head.startswith("["):
+    if head.startswith(("{", "[")):
         raise HTTPException(
             status_code=500,
             detail=(

@@ -131,7 +131,7 @@ curl -X POST "http://127.0.0.1:8000/separate" \
   --output stems.zip
 ```
 
-Optionally include `"lyrics"` in the JSON request to align supplied English
+Optionally include `"lyrics"` in the JSON request to align supplied
 lyrics instead of using the recognized text. The app still transcribes the
 vocals to estimate section boundaries, so alignment can fail if recognition
 differs substantially from the lyrics. Include repeated words and sections as
@@ -151,7 +151,29 @@ to use the existing `"whisperx"` default:
 {"url": "https://www.youtube.com/watch?v=VIDEO_ID", "model": "qwen"}
 ```
 
-Both backends currently transcribe in English. Qwen processes audio in
-25-second chunks to bound resource use and align longer songs. Words at chunk
-boundaries may be missed or duplicated. Its aligner normalizes punctuation;
-when lyrics are supplied, the original words and punctuation are preserved.
+Both backends default to English. Set `"language"` to a lowercase language code,
+for example `{"url": "...", "language": "pt"}` for Brazilian Portuguese.
+The same language is used for transcription and alignment.
+
+WhisperX accepts languages supported by both Whisper and its default alignment
+models: `ar`, `ca`, `cs`, `da`, `de`, `el`, `en`, `es`, `eu`, `fa`, `fi`,
+`fr`, `gl`, `he`, `hi`, `hr`, `hu`, `id`, `it`, `ja`, `ka`, `ko`, `lv`, `ml`,
+`nl`, `nn`, `no`, `pl`, `pt`, `ro`, `ru`, `sk`, `sl`, `sv`, `te`, `tl`,
+`tr`, `uk`, `ur`, `vi`, and `zh`. WhisperX may download the language's
+alignment model on first use.
+
+Qwen supports `de`, `en`, `es`, `fr`, `it`, `ja`, `ko`, `pt`, `ru`, `yue`
+(Cantonese), and `zh`. Other languages are rejected with HTTP 422 rather than
+switching models. Supplied lyrics are matched using whitespace-separated words;
+alignment may fail for languages that do not use spaces between words.
+
+Both backends divide audio into chunks. WhisperX uses voice activity detection;
+Qwen chooses a low-energy boundary in the last five seconds of each chunk,
+up to 180 seconds long. Quiet sections are not guaranteed to be silent, so
+words near boundaries can still be missed. Supplied-lyric alignment sections
+are limited to 35 seconds for WhisperX and 180 seconds for Qwen; these are
+separate from the transcription chunk sizes.
+Qwen's aligner normalizes punctuation; when lyrics are supplied, the original
+words and punctuation are preserved. If Qwen reaches its 4096-token generation
+limit, the app retries that chunk in smaller, low-energy-boundary pieces.
+Long chunks can need more memory and retries can increase processing time.

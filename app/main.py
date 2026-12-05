@@ -15,11 +15,11 @@ import zipfile
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from app.download import _materialize_input_audio, _resolve_cookiefile_path
 from app.separation import _available_separators, _select_separator_and_run
-from app.transcription import _transcribe_to_srt
+from app.transcription import QWEN_LANGUAGES, WHISPER_LANGUAGES, _transcribe_to_srt
 
 
 def _configure_logging() -> None:
@@ -108,6 +108,22 @@ class SeparateRequest(BaseModel):
     url: str
     lyrics: str | None = Field(default=None, min_length=1, max_length=10000)
     model: Literal["whisperx", "qwen"] = "whisperx"
+    language: str = "en"
+
+    @model_validator(mode="after")
+    def validate_language(self) -> SeparateRequest:
+        if self.model == "qwen" and self.language not in QWEN_LANGUAGES:
+            raise ValueError(
+                f"Language {self.language!r} is not supported by the Qwen aligner. "
+                f"Supported codes: {', '.join(sorted(QWEN_LANGUAGES))}"
+            )
+        if self.model == "whisperx" and self.language not in WHISPER_LANGUAGES:
+            raise ValueError(
+                f"Language {self.language!r} is not supported by WhisperX "
+                "transcription and default alignment. "
+                f"Supported codes: {', '.join(sorted(WHISPER_LANGUAGES))}"
+            )
+        return self
 
 
 @app.post("/separate")
@@ -164,7 +180,7 @@ async def separate_stems(
         srt_path = stems_dir / "vocals.srt"
         logger.info("[%s] Transcribing vocals to SRT", request_id)
         warning = _transcribe_to_srt(
-            vocals_path, srt_path, payload.lyrics, payload.model
+            vocals_path, srt_path, payload.lyrics, payload.model, payload.language
         )
         if warning:
             (stems_dir / "alignment-warning.txt").write_text(

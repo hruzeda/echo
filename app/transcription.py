@@ -5,6 +5,7 @@ from collections import Counter
 from difflib import SequenceMatcher
 import gc
 import logging
+import math
 from pathlib import Path
 import re
 from statistics import median
@@ -14,9 +15,27 @@ from typing import Any, Literal
 from fastapi import HTTPException
 import torch
 import whisperx
-from whisperx.utils import WriteSRT
+from whisperx.alignment import DEFAULT_ALIGN_MODELS_HF, DEFAULT_ALIGN_MODELS_TORCH
+from whisperx.utils import LANGUAGES, WriteSRT
 
 logger = logging.getLogger("echo")
+
+WHISPER_LANGUAGES = frozenset(LANGUAGES) & (
+    DEFAULT_ALIGN_MODELS_HF.keys() | DEFAULT_ALIGN_MODELS_TORCH.keys()
+)
+QWEN_LANGUAGES = {
+    "zh": "Chinese",
+    "en": "English",
+    "yue": "Cantonese",
+    "fr": "French",
+    "de": "German",
+    "it": "Italian",
+    "ja": "Japanese",
+    "ko": "Korean",
+    "pt": "Portuguese",
+    "ru": "Russian",
+    "es": "Spanish",
+}
 
 
 class LyricsAlignmentError(ValueError):
@@ -28,7 +47,12 @@ def _normalized_word(word: str) -> str:
 
 
 def _lyrics_segments(
-    lyrics: str, segments: list[dict[str, Any]], duration: float
+    lyrics: str,
+    segments: list[dict[str, Any]],
+    duration: float,
+    *,
+    max_section_seconds: float = 35,
+    trim_padding_to_limit: bool = False,
 ) -> list[dict[str, Any]]:
     lyric_words = lyrics.split()
     detected_words: list[str] = []
@@ -71,7 +95,23 @@ def _lyrics_segments(
     for index, words in groups:
         start = max(0.0, float(segments[index]["start"]) - 1.0)
         end = min(duration, float(segments[index]["end"]) + 1.0)
-        if end - start > 35:
+        if trim_padding_to_limit and end - start > max_section_seconds:
+            speech_start = max(0.0, float(segments[index]["start"]))
+            speech_end = min(duration, float(segments[index]["end"]))
+            if speech_end - speech_start > max_section_seconds:
+                raise LyricsAlignmentError(
+                    "A lyric section is too long to align safely"
+                )
+            excess = end - start - max_section_seconds
+            left_trim = min(speech_start - start, excess / 2)
+            right_trim = min(end - speech_end, excess - left_trim)
+            left_trim = excess - right_trim
+            start += left_trim
+            end -= right_trim
+        if end - start > max_section_seconds and not (
+            trim_padding_to_limit
+            and math.isclose(end - start, max_section_seconds, rel_tol=0, abs_tol=1e-9)
+        ):
             raise LyricsAlignmentError("A lyric section is too long to align safely")
         result.append({"start": start, "end": end, "text": " ".join(words)})
     for previous, current in zip(result, result[1:], strict=False):
@@ -187,6 +227,7 @@ def _transcribe_to_srt(
     output_srt: Path,
     lyrics: str | None = None,
     model_name: Literal["whisperx", "qwen"] = "whisperx",
+    language: str = "en",
 ) -> str | None:
     logger.info("Transcribing audio with %s: %s", model_name, audio_path)
     start = time.perf_counter()
@@ -197,13 +238,13 @@ def _transcribe_to_srt(
         if model_name == "qwen":
             from app.qwen import transcribe_and_align
 
-            aligned = transcribe_and_align(audio, device, lyrics)
+            aligned = transcribe_and_align(audio, device, lyrics, language)
         else:
             model = whisperx.load_model(
                 "base",
                 device,
                 compute_type="float16" if device == "cuda" else "int8",
-                language="en",
+                language=language,
             )
             result = model.transcribe(audio, batch_size=4)
             del model
@@ -217,10 +258,10 @@ def _transcribe_to_srt(
                 if lyrics is not None:
                     segments = _lyrics_segments(lyrics, segments, len(audio) / 16000)
                 align_model, metadata = whisperx.load_align_model(
-                    language_code="en", device=device
+                    language_code=language, device=device
                 )
                 aligned = whisperx.align(segments, align_model, metadata, audio, device)
-                aligned["language"] = "en"
+                aligned["language"] = language
                 if lyrics is not None:
                     _validate_lyric_words(lyrics, aligned["word_segments"])
             except LyricsAlignmentError:
@@ -231,7 +272,7 @@ def _transcribe_to_srt(
                     "segments": _estimate_lyric_lines(
                         lyrics, detected_segments, len(audio) / 16000
                     ),
-                    "language": "en",
+                    "language": language,
                     "alignment_warning": ALIGNMENT_WARNING,
                 }
 
